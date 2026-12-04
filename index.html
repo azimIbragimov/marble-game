@@ -38,19 +38,74 @@
 <script>
 // ─── Canvas Setup ───────────────────────────────────────────────────────────
 const canvas = document.getElementById('c');
-const ctx    = canvas.getContext('2d');
+const screenCtx = canvas.getContext('2d');
+let ctx = screenCtx;   // swapped to an offscreen context while a sprite is rendered
 
 const W = 390, H = 650;
 
+// Phones report a devicePixelRatio of 3; 2 looks the same and fills far fewer pixels.
+const MAX_DPR = 2;
+let renderScale = 1;
+
 function resize() {
   const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
-  const dpr   = window.devicePixelRatio || 1;
+  const dpr   = Math.min(window.devicePixelRatio || 1, MAX_DPR);
   canvas.style.width  = W * scale + 'px';
   canvas.style.height = H * scale + 'px';
   canvas.width  = Math.round(W * scale * dpr);
   canvas.height = Math.round(H * scale * dpr);
-  ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+  renderScale = canvas.width / W;
+  screenCtx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+  spriteCache.clear();
 }
+
+// ─── Sprite cache ───────────────────────────────────────────────────────────
+// Static scenery is drawn once into offscreen canvases and then blitted, which
+// is far cheaper on phones than re-running hundreds of path calls every frame.
+const spriteCache = new Map();
+
+function sprite(key, w, h, draw) {
+  let s = spriteCache.get(key);
+  if (!s) {
+    s = document.createElement('canvas');
+    s.width  = Math.max(1, Math.ceil(w * renderScale));
+    s.height = Math.max(1, Math.ceil(h * renderScale));
+    const main = ctx;
+    ctx = s.getContext('2d');
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+    draw();
+    ctx = main;
+    spriteCache.set(key, s);
+  }
+  return s;
+}
+
+function blit(s, x, y, w, h) {
+  ctx.drawImage(s, x, y, w, h);
+}
+
+// Draw passes: a cached tile is rendered once with only its static parts,
+// then each frame only its animated parts are drawn on top.
+let drawStatic = true, drawLive = true;
+
+// fn(x, t) draws one tile whose layer position is x. The box (bx0, by0, bw, bh)
+// is the tile's extent relative to x and to the top of the screen.
+function cachedTile(key, x, t, bx0, by0, bw, bh, fn, hasLive = true) {
+  const s = sprite(key, bw, bh, () => {
+    ctx.translate(-bx0, -by0);
+    drawLive = false;
+    fn(0, 0);
+    drawLive = true;
+  });
+  blit(s, x + bx0, by0, bw, bh);
+  if (hasLive) {
+    drawStatic = false;
+    fn(x, t);
+    drawStatic = true;
+  }
+}
+
+const mod = (i, n) => ((i % n) + n) % n;
 resize();
 window.addEventListener('resize', resize);
 
@@ -200,7 +255,23 @@ function initGame(worldIdx) {
   deathFlash     = 0;
   legPhase       = 0;
   newBest        = false;
+  prewarmWorld(WORLDS[worldIdx]);
   setState(STATE.PLAY);
+}
+
+// Render every scenery variant once up front so no sprite is built mid-run.
+function prewarmWorld(world) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, 0, 0);
+  ctx.clip();
+  for (let s = 0; s <= 6000; s += 150) {
+    world.backdrop(s, 0);
+    world.floor(s);
+  }
+  drawIcon(world.collectible, 0, 0, 24);
+  drawIcon(world.collectible, 0, 0, 16);
+  ctx.restore();
 }
 
 function setState(s) {
@@ -223,12 +294,19 @@ function eachTile(scroll, spacing, fn) {
   }
 }
 
+// A radial light falloff, cached once per color/size and faded with globalAlpha.
 function glow(x, y, r, rgb, alpha) {
-  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-  g.addColorStop(0, `rgba(${rgb},${alpha})`);
-  g.addColorStop(1, `rgba(${rgb},0)`);
-  ctx.fillStyle = g;
-  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  const s = sprite('glow|' + rgb + '|' + r, r * 2, r * 2, () => {
+    const g = ctx.createRadialGradient(r, r, 0, r, r, r);
+    g.addColorStop(0, `rgba(${rgb},1)`);
+    g.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, r * 2, r * 2);
+  });
+  const a = ctx.globalAlpha;
+  ctx.globalAlpha = a * alpha;
+  blit(s, x - r, y - r, r * 2, r * 2);
+  ctx.globalAlpha = a;
 }
 
 function vGradient(y0, y1, stops) {
@@ -255,6 +333,8 @@ const GAMENIGHT_FLOOR = {
   seam: 'rgba(15,5,12,0.6)', edge: 'rgba(255,196,150,0.28)', baseboard: '#1a0f18',
 };
 
+const PLANK_PERIOD = 7;
+
 // Wood floor seen at a slight angle: rows get taller and faster toward the viewer.
 function drawPlankFloor(scroll, f) {
   ctx.fillStyle = f.baseboard;
@@ -267,15 +347,23 @@ function drawPlankFloor(scroll, f) {
   let y = GROUND_Y;
   [10, 13, 16, 20, 25, 31].forEach((rh, r) => {
     const plank = 80 + r * 26;
-    eachTile(scroll * (1 + r * 0.12) + r * 57, plank, (x, i) => {
-      const v = rand(i * 13 + r * 101);
-      if (v < 0.66) {
-        ctx.fillStyle = v < 0.33 ? f.tintA : f.tintB;
-        ctx.fillRect(x, y, plank, rh);
+    // Each row is a cached strip of planks whose pattern repeats every PLANK_PERIOD.
+    const count = PLANK_PERIOD + Math.ceil(W / plank) + 2;
+    const strip = sprite('floor|' + f.base + '|' + r, count * plank, rh, () => {
+      for (let i = 0; i < count; i++) {
+        const v = rand(mod(i, PLANK_PERIOD) * 13 + r * 101);
+        if (v < 0.66) {
+          ctx.fillStyle = v < 0.33 ? f.tintA : f.tintB;
+          ctx.fillRect(i * plank, 0, plank, rh);
+        }
+        ctx.fillStyle = f.seam;
+        ctx.fillRect(i * plank, 0, 1.5, rh);
       }
-      ctx.fillStyle = f.seam;
-      ctx.fillRect(x, y, 1.5, rh);
     });
+    const s = scroll * (1 + r * 0.12) + r * 57;
+    const i0 = Math.floor(s / plank) - 1;
+    const x0 = i0 * plank - s - mod(i0, PLANK_PERIOD) * plank;
+    blit(strip, x0, y, count * plank, rh);
     ctx.fillStyle = f.seam;
     ctx.fillRect(0, y, W, 1.5);
     y += rh;
@@ -295,7 +383,7 @@ function drawLibraryBackdrop(scroll, t) {
   ctx.fillRect(0, 0, W, GROUND_Y);
 
   const winScroll = scroll * 0.2;
-  eachTile(winScroll, 250, (x) => {
+  eachTile(winScroll, 250, (tx) => cachedTile('lib-win', tx, t, 56, 86, 112, 176, (x) => {
     const wx = x + 70, wy = 96, ww = 84, wh = 150;
     archPath(wx - 7, wy - 7, ww + 14, wh + 14);
     ctx.fillStyle = '#7a5230';
@@ -311,7 +399,7 @@ function drawLibraryBackdrop(scroll, t) {
     ctx.fillRect(wx, wy + wh * 0.72, ww, 4);
     ctx.fillStyle = '#6a4526';
     ctx.fillRect(wx - 12, wy + wh + 5, ww + 24, 8);
-  });
+  }, false));
 
   // Wood paneling along the lower wall
   ctx.fillStyle = '#d2b07c';
@@ -322,9 +410,12 @@ function drawLibraryBackdrop(scroll, t) {
   ctx.lineWidth = 2;
   eachTile(scroll * 0.45, 70, (x) => ctx.strokeRect(x + 8, GROUND_Y - 106, 54, 84));
 
-  eachTile(scroll * 0.45, 250, (x, i) => {
-    if (((i % 3) + 3) % 3 === 1) drawCoffeeShop(x + 22, 268, 190, t);
-    else drawBookshelf(x + 30, 268, 172, i);
+  eachTile(scroll * 0.45, 250, (tx, i) => {
+    const v = mod(i, 6), cafe = v % 3 === 1;
+    cachedTile('lib-' + v, tx, t, 10, 250, 220, GROUND_Y - 250, (x, tt) => {
+      if (cafe) drawCoffeeShop(x + 22, 268, 190, tt);
+      else if (drawStatic) drawBookshelf(x + 30, 268, 172, v);
+    }, cafe);
   });
 
   ctx.fillStyle = 'rgba(241,226,194,0.22)';
@@ -426,14 +517,23 @@ function drawGameNightBackdrop(scroll, t) {
   ctx.fillStyle = 'rgba(255,255,255,0.025)';
   eachTile(scroll * 0.3, 36, (x) => ctx.fillRect(x, 0, 18, GROUND_Y));
 
-  eachTile(scroll * 0.15, 400, (x, i) => drawNightWindow(x + 130, 140, i, t));
+  eachTile(scroll * 0.15, 400, (tx, i) => {
+    const v = mod(i, 3);
+    cachedTile('gn-win-' + v, tx, t, 94, 118, 184, 198, (x, tt) => drawNightWindow(x + 130, 140, v, tt));
+  });
   const isTable = (i) => ((i % 2) + 2) % 2 === 0;
-  eachTile(scroll * 0.4, 300, (x, i) => { if (!isTable(i)) drawGameShelf(x + 20, 352, 140, i); });
+  eachTile(scroll * 0.4, 300, (tx, i) => {
+    if (isTable(i)) return;
+    const v = mod(i, 6);
+    cachedTile('gn-shelf-' + v, tx, t, 18, 336, 144, GROUND_Y - 336, (x) => drawGameShelf(x + 20, 352, 140, v), false);
+  });
 
   ctx.fillStyle = 'rgba(28,17,40,0.25)';
   ctx.fillRect(0, 0, W, GROUND_Y);
 
-  eachTile(scroll * 0.4, 300, (x, i) => { if (isTable(i)) drawGameTable(x + 10, t); });
+  eachTile(scroll * 0.4, 300, (tx, i) => {
+    if (isTable(i)) cachedTile('gn-table', tx, t, -20, 126, 340, GROUND_Y - 126, (x, tt) => drawGameTable(x + 10, tt));
+  });
 
   // Floor lamps in the gaps between shelves
   eachTile(scroll * 0.4, 300, (x, i) => {
@@ -484,16 +584,20 @@ function drawGameNightBackdrop(scroll, t) {
 
 function drawNightWindow(wx, wy, seed, t) {
   const ww = 110, wh = 140;
+  if (drawLive) {
+    // Twinkling stars (drawn over the cached window)
+    for (let k = 0; k < 8; k++) {
+      ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(t * 1.6 + k * 1.7));
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(wx + 6 + rand(seed * 20 + k) * (ww - 12), wy + 6 + rand(seed * 20 + k + 50) * wh * 0.75, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+  if (!drawStatic) return;
   ctx.fillStyle = '#4a3326';
   ctx.fillRect(wx - 7, wy - 7, ww + 14, wh + 14);
   ctx.fillStyle = vGradient(wy, wy + wh, [[0, '#0f1638'], [1, '#2e3c7c']]);
   ctx.fillRect(wx, wy, ww, wh);
-  for (let k = 0; k < 8; k++) {
-    ctx.globalAlpha = 0.45 + 0.55 * Math.abs(Math.sin(t * 1.6 + k * 1.7));
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(wx + 6 + rand(seed * 20 + k) * (ww - 12), wy + 6 + rand(seed * 20 + k + 50) * wh * 0.75, 2, 2);
-  }
-  ctx.globalAlpha = 1;
   glow(wx + 78, wy + 36, 42, '255,240,190', 0.4);
   ctx.fillStyle = '#fff3c4';
   ctx.beginPath();
@@ -747,6 +851,7 @@ const BARISTA = { skin: SKIN_LIGHT, hair: '#7a4a2a', style: 'short', shirt: '#2b
 
 function drawCoffeeShop(x, top, w, t) {
   const counterY = 462;
+  if (drawStatic) {
   ctx.fillStyle = '#3b2a20';
   ctx.fillRect(x, top + 20, w, GROUND_Y - top - 20);
 
@@ -898,8 +1003,11 @@ function drawCoffeeShop(x, top, w, t) {
   ctx.arc(pdx, counterY - 17, 2.2, 0, Math.PI * 2);
   ctx.fill();
 
+  }
+
   // Two cups waiting for us
   [['Emily', x + w - 46], [MY_NAME, x + w - 24]].forEach(([name, cx], k) => {
+    if (drawStatic) {
     ctx.fillStyle = '#fbfbf8';
     ctx.beginPath();
     ctx.moveTo(cx - 8, counterY - 24);
@@ -922,6 +1030,8 @@ function drawCoffeeShop(x, top, w, t) {
     ctx.font = 'italic bold 6.5px -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(name, cx, counterY - 13);
+    }
+    if (!drawLive) return;
     ctx.strokeStyle = 'rgba(255,255,255,0.6)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -948,6 +1058,17 @@ function drawMeeple(x, y, c) {
 
 function drawGameTable(x, t) {
   const by = GROUND_Y - 80;
+  if (drawLive) {
+    // The die being rolled (drawn over the cached table)
+    const roll = Math.floor(t * 0.7) % 6;
+    ctx.fillStyle = '#f4efe6';
+    ctx.beginPath();
+    ctx.roundRect(x + 140, by - 17, 9, 9, 2);
+    ctx.fill();
+    ctx.fillStyle = '#c23b3b';
+    for (let d = 0; d <= roll % 3; d++) ctx.fillRect(x + 141.5 + d * 2.5, by - 15.5 + d * 2.5, 1.8, 1.8);
+  }
+  if (!drawStatic) return;
   glow(x + 140, by - 50, 170, '255,196,120', 0.28);
 
   // Pendant lamp over the table
@@ -1001,13 +1122,6 @@ function drawGameTable(x, t) {
   drawMeeple(x + 102, by - 8, '#d94f4f');
   drawMeeple(x + 122, by - 8, '#3f8fd9');
   drawMeeple(x + 168, by - 8, '#f2c14e');
-  const roll = Math.floor(t * 0.7) % 6;
-  ctx.fillStyle = '#f4efe6';
-  ctx.beginPath();
-  ctx.roundRect(x + 140, by - 17, 9, 9, 2);
-  ctx.fill();
-  ctx.fillStyle = '#c23b3b';
-  for (let d = 0; d <= roll % 3; d++) ctx.fillRect(x + 141.5 + d * 2.5, by - 15.5 + d * 2.5, 1.8, 1.8);
   ctx.fillStyle = '#f7f3ea';
   ctx.fillRect(x + 56, by - 7, 12, 3);
   ctx.fillRect(x + 220, by - 7, 12, 3);
@@ -1045,7 +1159,10 @@ function drawFestBackdrop(scroll, t) {
   ctx.fillStyle = vGradient(0, GROUND_Y, [[0, '#f5e6cc'], [1, '#ecd3a8']]);
   ctx.fillRect(0, 0, W, GROUND_Y);
 
-  eachTile(scroll * 0.15, 210, (x, i) => drawAutumnWindow(x + 60, 184, i, t));
+  eachTile(scroll * 0.15, 210, (tx, i) => {
+    const v = mod(i, 3);
+    cachedTile('fest-win-' + v, tx, t, 52, 176, 106, 114, (x, tt) => drawAutumnWindow(x + 60, 184, v, tt));
+  });
 
   ctx.fillStyle = '#b98a58';
   ctx.fillRect(0, GROUND_Y - 150, W, 150);
@@ -1056,7 +1173,7 @@ function drawFestBackdrop(scroll, t) {
   ctx.fillRect(0, 0, W, GROUND_Y);
 
   // Festival banner
-  eachTile(scroll * 0.2, 520, (x) => {
+  eachTile(scroll * 0.2, 520, (tx) => cachedTile('fest-banner', tx, t, 176, 0, 158, 130, (x) => {
     const bx = x + 180, by = 92, bw = 150, bh = 34;
     ctx.strokeStyle = '#6b4a2a';
     ctx.lineWidth = 1.5;
@@ -1075,14 +1192,16 @@ function drawFestBackdrop(scroll, t) {
     ctx.font = 'bold 19px -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('Fall Fest', bx + bw / 2, by + 24);
-  });
+  }, false));
 
-  eachTile(scroll * 0.45, 270, (x, i) => {
-    const kind = ((i % 4) + 4) % 4;
-    if (kind === 0) drawFoodStand(x + 22, 'Блины', 'blini', t);
-    else if (kind === 1) drawStage(x + 6, t);
-    else if (kind === 2) drawFoodStand(x + 22, 'Пельмени · Борщ', 'pelmeni', t);
-    else drawMovieCorner(x + 12, t);
+  eachTile(scroll * 0.45, 270, (tx, i) => {
+    const kind = mod(i, 4);
+    cachedTile('fest-' + kind, tx, t, -4, 270, 280, GROUND_Y - 270, (x, tt) => {
+      if (kind === 0) drawFoodStand(x + 22, 'Блины', 'blini', tt);
+      else if (kind === 1) drawStage(x + 6, tt);
+      else if (kind === 2) drawFoodStand(x + 22, 'Пельмени · Борщ', 'pelmeni', tt);
+      else drawMovieCorner(x + 12, tt);
+    });
   });
 
   // Bunting in flag + autumn colors
@@ -1114,6 +1233,23 @@ function drawFestBackdrop(scroll, t) {
 
 function drawAutumnWindow(wx, wy, seed, t) {
   const ww = 90, wh = 98;
+  if (drawLive) {
+    // Falling leaves (drawn over the cached window, clipped to the glass)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(wx, wy, ww, wh);
+    ctx.clip();
+    for (let k = 0; k < 2; k++) {
+      const lx = wx + ((t * 14 + rand(seed + k) * ww + k * 40) % ww);
+      const ly = wy + ((t * 22 + rand(seed * 2 + k) * wh) % (wh - 16));
+      ctx.fillStyle = LEAF_COLORS[k];
+      ctx.beginPath();
+      ctx.ellipse(lx, ly, 3, 1.8, t * 2 + k, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+  if (!drawStatic) return;
   ctx.fillStyle = '#7a5230';
   ctx.fillRect(wx - 6, wy - 6, ww + 12, wh + 12);
   ctx.save();
@@ -1135,14 +1271,6 @@ function drawAutumnWindow(wx, wy, seed, t) {
     ctx.arc(tx + 9, wy + wh - 41, 9, 0, Math.PI * 2);
     ctx.fill();
   }
-  for (let k = 0; k < 2; k++) {
-    const lx = wx + ((t * 14 + rand(seed + k) * ww + k * 40) % ww);
-    const ly = wy + ((t * 22 + rand(seed * 2 + k) * wh) % (wh - 16));
-    ctx.fillStyle = LEAF_COLORS[k];
-    ctx.beginPath();
-    ctx.ellipse(lx, ly, 3, 1.8, t * 2 + k, 0, Math.PI * 2);
-    ctx.fill();
-  }
   ctx.restore();
   ctx.fillStyle = '#7a5230';
   ctx.fillRect(wx + ww / 2 - 2, wy, 4, wh);
@@ -1152,6 +1280,7 @@ function drawAutumnWindow(wx, wy, seed, t) {
 function drawFoodStand(x, label, kind, t) {
   const w = 220, top = 336, counterY = 470;
 
+  if (drawStatic) {
   ctx.fillStyle = '#f7ecd6';
   ctx.fillRect(x + 8, top + 20, w - 16, counterY - top - 20);
   ctx.fillStyle = '#a0703f';
@@ -1228,8 +1357,10 @@ function drawFoodStand(x, label, kind, t) {
   }
   ctx.fillStyle = '#e9d3a8';
   ctx.fillRect(x, counterY, w, 9);
+  }
 
   if (kind === 'blini') {
+    if (drawStatic) {
     ctx.fillStyle = '#fbf7ee';
     ctx.beginPath();
     ctx.ellipse(x + 46, counterY - 2, 24, 4, 0, 0, Math.PI * 2);
@@ -1250,8 +1381,10 @@ function drawFoodStand(x, label, kind, t) {
     ctx.fill();
     ctx.fillStyle = '#8a1c2a';
     ctx.fillRect(x + 101, counterY - 7, 14, 2);
+    }
     drawSamovar(x + 170, counterY, t);
   } else {
+    if (drawStatic) {
     drawGzhelBowl(x + 40, counterY, 20, (bx, by) => {
       [[-12, 0], [-4, 0], [4, 0], [12, 0], [-8, -4], [0, -4], [8, -4], [-3, -8], [4, -8]].forEach(([dx, dy]) => {
         ctx.fillStyle = '#f4ead2';
@@ -1284,6 +1417,8 @@ function drawFoodStand(x, label, kind, t) {
       ctx.ellipse(x + 124 + k * 9.5, counterY - 7, 5, 3.4, 0, 0, Math.PI * 2);
       ctx.fill();
     }
+    }
+    if (!drawLive) return;
     ctx.strokeStyle = 'rgba(255,255,255,0.55)';
     ctx.lineWidth = 1.5;
     for (let s = 0; s < 2; s++) {
@@ -1315,6 +1450,7 @@ function drawGzhelBowl(cx, baseY, r, fillContents) {
 }
 
 function drawSamovar(cx, baseY, t) {
+  if (drawStatic) {
   ctx.fillStyle = '#9a6a1e';
   ctx.fillRect(cx - 12, baseY - 6, 4, 6);
   ctx.fillRect(cx + 8, baseY - 6, 4, 6);
@@ -1338,6 +1474,8 @@ function drawSamovar(cx, baseY, t) {
   ctx.beginPath();
   ctx.arc(cx, baseY - 56, 3, 0, Math.PI * 2);
   ctx.stroke();
+  }
+  if (!drawLive) return;
   ctx.strokeStyle = 'rgba(255,255,255,0.6)';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -1347,7 +1485,10 @@ function drawSamovar(cx, baseY, t) {
 
 function drawStage(x, t) {
   const w = 256, floorY = 470, top = 300;
+  const gy = floorY - 84;
+  const gx = x + 210;
 
+  if (drawStatic) {
   ctx.fillStyle = '#8b1a1a';
   ctx.fillRect(x, top, w, floorY - top);
   ctx.fillStyle = 'rgba(0,0,0,0.18)';
@@ -1416,8 +1557,6 @@ function drawStage(x, t) {
   ctx.fill();
 
   // Guitarist in a kosovorotka
-  const gy = floorY - 84;
-  const gx = x + 210;
   drawPerson(gx, gy, GUITARIST, { legs: true, busyRightHand: true });
   ctx.save();
   ctx.translate(gx - 2, gy + 36);
@@ -1437,8 +1576,22 @@ function drawStage(x, t) {
   ctx.restore();
   ctx.fillStyle = GUITARIST.skin;
   ctx.beginPath();
-  ctx.arc(gx - 4 + Math.sin(t * 14) * 2, gy + 40, 3.5, 0, Math.PI * 2);
   ctx.arc(gx + 22, gy + 22, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#6b3a22';
+  ctx.fillRect(x - 6, floorY, w + 12, GROUND_Y - floorY);
+  ctx.fillStyle = '#9a5a32';
+  ctx.fillRect(x - 6, floorY, w + 12, 5);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  for (let s = x + 30; s < x + w; s += 40) ctx.fillRect(s, floorY + 5, 2, GROUND_Y - floorY - 5);
+  }
+  if (!drawLive) return;
+
+  // Strumming hand
+  ctx.fillStyle = GUITARIST.skin;
+  ctx.beginPath();
+  ctx.arc(gx - 4 + Math.sin(t * 14) * 2, gy + 40, 3.5, 0, Math.PI * 2);
   ctx.fill();
 
   // Music notes
@@ -1451,13 +1604,6 @@ function drawStage(x, t) {
     ctx.fillText(k % 2 ? '♫' : '♪', x + 60 + k * 50 + Math.sin(ph * 6 + k) * 8, floorY - 110 - ph * 70);
   }
   ctx.globalAlpha = 1;
-
-  ctx.fillStyle = '#6b3a22';
-  ctx.fillRect(x - 6, floorY, w + 12, GROUND_Y - floorY);
-  ctx.fillStyle = '#9a5a32';
-  ctx.fillRect(x - 6, floorY, w + 12, 5);
-  ctx.fillStyle = 'rgba(0,0,0,0.2)';
-  for (let s = x + 30; s < x + w; s += 40) ctx.fillRect(s, floorY + 5, 2, GROUND_Y - floorY - 5);
 }
 
 const CHEF_A = { skin: SKIN_LIGHT, hair: '#4a3020', style: 'short', shirt: '#fbfbfb' };
@@ -1487,6 +1633,10 @@ function drawChef(x, y, p) {
 }
 
 function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
+  const cy = sy + sh - 30;
+  const px = sx + 92;
+  const fx = sx + 160;
+  if (drawStatic) {
   // Tiled restaurant-kitchen wall
   ctx.fillStyle = '#eef2f2';
   ctx.fillRect(sx, sy, sw, sh);
@@ -1528,7 +1678,6 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   ctx.restore();
 
   // Steel counter and stove
-  const cy = sy + sh - 30;
   ctx.fillStyle = '#b8c0c4';
   ctx.fillRect(sx, cy, sw, 30);
   ctx.fillStyle = '#dfe4e6';
@@ -1537,13 +1686,33 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   for (let k = 1; k < 4; k++) ctx.fillRect(sx + k * 54, cy + 6, 1, 24);
 
   // Big red pot being stirred, steaming
-  const px = sx + 92;
   ctx.fillStyle = '#c0392b';
   ctx.beginPath();
   ctx.roundRect(px - 16, cy - 16, 32, 17, 3);
   ctx.fill();
   ctx.fillStyle = '#a02a20';
   ctx.fillRect(px - 19, cy - 16, 38, 3);
+
+  // Pan
+  ctx.fillStyle = '#2b2b2b';
+  ctx.beginPath();
+  ctx.ellipse(fx, cy - 4, 15, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(fx + 13, cy - 6, 18, 3);
+
+  // Show title
+  ctx.font = 'bold 15px -apple-system, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#fff';
+  ctx.strokeText('КУХНЯ', sx + 8, sy + sh - 8);
+  ctx.fillStyle = '#d6261e';
+  ctx.fillText('КУХНЯ', sx + 8, sy + sh - 8);
+  }
+  if (!drawLive) return;
+
+  // Spoon stirring the pot
   ctx.strokeStyle = '#7a5a3a';
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -1558,45 +1727,23 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
     ctx.stroke();
   }
 
-  // Pan with food being flipped
-  const fx = sx + 160;
+  // Food being flipped in the pan
   const hop = Math.abs(Math.sin(t * 3.5)) * 16;
-  ctx.fillStyle = '#2b2b2b';
-  ctx.beginPath();
-  ctx.ellipse(fx, cy - 4, 15, 4, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillRect(fx + 13, cy - 6, 18, 3);
   ctx.fillStyle = '#e0a040';
   ctx.beginPath();
   ctx.ellipse(fx, cy - 8 - hop, 9, 3, Math.sin(t * 7) * 0.6, 0, Math.PI * 2);
   ctx.fill();
-
-  // Show title
-  ctx.font = 'bold 15px -apple-system, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = '#fff';
-  ctx.strokeText('КУХНЯ', sx + 8, sy + sh - 8);
-  ctx.fillStyle = '#d6261e';
-  ctx.fillText('КУХНЯ', sx + 8, sy + sh - 8);
 }
 
 function drawMovieCorner(x, t) {
   const sx = x + 14, sy = 312, sw = 214, sh = 118;
 
   // Marquee sign
+  if (drawStatic) {
   ctx.fillStyle = '#2a1a12';
   ctx.beginPath();
   ctx.roundRect(x + 76, 278, 90, 26, 4);
   ctx.fill();
-  for (let k = 0; k < 10; k++) {
-    ctx.fillStyle = (Math.floor(t * 4) + k) % 2 ? '#ffd75a' : '#7a5a2a';
-    ctx.beginPath();
-    ctx.arc(x + 80 + k * 9.2, 281, 1.6, 0, Math.PI * 2);
-    ctx.arc(x + 80 + k * 9.2, 301, 1.6, 0, Math.PI * 2);
-    ctx.fill();
-  }
   ctx.fillStyle = '#ffd75a';
   ctx.font = 'bold 14px -apple-system, sans-serif';
   ctx.textAlign = 'center';
@@ -1604,6 +1751,14 @@ function drawMovieCorner(x, t) {
 
   ctx.fillStyle = '#1d1d1d';
   ctx.fillRect(sx - 5, sy - 5, sw + 10, sh + 10);
+  }
+  if (drawLive) for (let k = 0; k < 10; k++) {
+    ctx.fillStyle = (Math.floor(t * 4) + k) % 2 ? '#ffd75a' : '#7a5a2a';
+    ctx.beginPath();
+    ctx.arc(x + 80 + k * 9.2, 281, 1.6, 0, Math.PI * 2);
+    ctx.arc(x + 80 + k * 9.2, 301, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // An episode of «Кухня» on screen
   ctx.save();
@@ -1611,12 +1766,15 @@ function drawMovieCorner(x, t) {
   ctx.rect(sx, sy, sw, sh);
   ctx.clip();
   drawKukhnyaEpisode(sx, sy, sw, sh, t);
+  if (drawStatic) {
   const vg = ctx.createRadialGradient(sx + sw / 2, sy + sh / 2, sh * 0.45, sx + sw / 2, sy + sh / 2, sw * 0.7);
   vg.addColorStop(0, 'rgba(0,0,0,0)');
   vg.addColorStop(1, 'rgba(0,0,0,0.3)');
   ctx.fillStyle = vg;
   ctx.fillRect(sx, sy, sw, sh);
+  }
   ctx.restore();
+  if (!drawStatic) return;
 
   // Audience watching from their seats
   const hairs = ['#3a2a1f', '#e2c06c', '#6b4226', '#1b1b1b', '#c8a060'];
@@ -1991,15 +2149,19 @@ function drawButton(b, label, fill, textColor, font) {
   ctx.textBaseline = 'alphabetic';
 }
 
+// Emoji glyphs are slow to rasterize on phones, so each is drawn once and cached.
 function drawIcon(emoji, x, y, size) {
-  ctx.font = size + 'px serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(emoji, x, y + size * 0.06);
-  ctx.textBaseline = 'alphabetic';
+  const box = size * 1.5;
+  const s = sprite('icon|' + emoji + '|' + size, box, box, () => {
+    ctx.font = size + 'px serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(emoji, box / 2, box / 2 + size * 0.06);
+  });
+  blit(s, x - box / 2, y - box / 2, box, box);
 }
 
-function drawCountBadge(emoji, count, rightX, y, textColor) {
+function drawCountBadge(emoji, count, rightX, y, textColor, outline = null) {
   ctx.font = 'bold 15px -apple-system, sans-serif';
   const label = '× ' + count;
   const tw = ctx.measureText(label).width;
@@ -2012,6 +2174,12 @@ function drawCountBadge(emoji, count, rightX, y, textColor) {
   ctx.font = 'bold 15px -apple-system, sans-serif';
   ctx.textAlign = 'right';
   ctx.fillStyle = textColor;
+  if (outline) {
+    ctx.strokeStyle = outline;
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'round';
+    ctx.strokeText(label, rightX, y + 5);
+  }
   ctx.fillText(label, rightX, y + 5);
 }
 
@@ -2177,25 +2345,31 @@ function drawGame(t) {
     ctx.fillRect(0, 0, W, H);
   }
 
-  // HUD
+  // HUD (a soft outline instead of shadowBlur, which is very slow on phones)
   ctx.save();
-  ctx.shadowColor = world.hudShadow;
-  ctx.shadowBlur = 6;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = world.hudShadow;
   ctx.fillStyle = world.hudColor;
   ctx.textAlign = 'left';
   ctx.font = 'bold 16px -apple-system, sans-serif';
+  ctx.lineWidth = 4;
+  ctx.strokeText(world.name, 16, 48);
   ctx.fillText(world.name, 16, 48);
 
   ctx.textAlign = 'right';
   ctx.font = 'bold 28px -apple-system, sans-serif';
+  ctx.lineWidth = 5;
+  ctx.strokeText(score, W - 16, 50);
   ctx.fillText(score, W - 16, 50);
-  drawCountBadge(world.collectible, collectedCount, W - 16, 74, world.hudColor);
+  drawCountBadge(world.collectible, collectedCount, W - 16, 74, world.hudColor, world.hudShadow);
   ctx.fillStyle = world.hudColor;
 
   if (elapsed < 2.5 && state === STATE.PLAY) {
     ctx.globalAlpha = Math.min(1, (2.5 - elapsed) * 1.5);
     ctx.textAlign = 'center';
     ctx.font = 'bold 20px -apple-system, sans-serif';
+    ctx.lineWidth = 4;
+    ctx.strokeText('Tap to jump!', W / 2, 230);
     ctx.fillText('Tap to jump!', W / 2, 230);
   }
   ctx.restore();
@@ -2341,6 +2515,11 @@ function updatePlay(dt) {
 
 // ─── Main Loop ──────────────────────────────────────────────────────────────
 function loop(ts) {
+  // 120 Hz phones would otherwise draw twice as many frames as needed.
+  if (ts - lastTs < 1000 / 60 - 2) {
+    requestAnimationFrame(loop);
+    return;
+  }
   const dt = Math.min((ts - lastTs) / 1000, 0.05);
   lastTs = ts;
   totalTime += dt;
