@@ -532,7 +532,7 @@ function drawGameNightBackdrop(scroll, t) {
   ctx.fillRect(0, 0, W, GROUND_Y);
 
   eachTile(scroll * 0.4, 300, (tx, i) => {
-    if (isTable(i)) cachedTile('gn-table', tx, t, -20, 126, 340, GROUND_Y - 126, (x, tt) => drawGameTable(x + 10, tt));
+    if (isTable(i)) drawGameTable(tx + 10, t);
   });
 
   // Floor lamps in the gaps between shelves
@@ -1056,90 +1056,102 @@ function drawMeeple(x, y, c) {
   ctx.fill();
 }
 
+// A person (or chef) cached as a sprite so it can bob around cheaply every frame.
+function drawPersonSprite(key, x, y, p, opts = {}, chef = false) {
+  const s = sprite('person|' + key, 60, 130, () => {
+    if (chef) drawChef(30, 40, p);
+    else drawPerson(30, 40, p, opts);
+  });
+  blit(s, x - 30, y - 40, 60, 130);
+}
+
+// The friends sit between a cached back layer (lamp) and front layer (table),
+// so they can keep moving while the furniture stays pre-rendered.
 function drawGameTable(x, t) {
   const by = GROUND_Y - 80;
-  if (drawLive) {
-    // The die being rolled (drawn over the cached table)
-    const roll = Math.floor(t * 0.7) % 6;
-    ctx.fillStyle = '#f4efe6';
-    ctx.beginPath();
-    ctx.roundRect(x + 140, by - 17, 9, 9, 2);
-    ctx.fill();
-    ctx.fillStyle = '#c23b3b';
-    for (let d = 0; d <= roll % 3; d++) ctx.fillRect(x + 141.5 + d * 2.5, by - 15.5 + d * 2.5, 1.8, 1.8);
-  }
-  if (!drawStatic) return;
-  glow(x + 140, by - 50, 170, '255,196,120', 0.28);
 
-  // Pendant lamp over the table
-  ctx.strokeStyle = '#0d0710';
-  ctx.lineWidth = 1.5;
+  cachedTile('gn-table-back', x, t, -30, 126, 340, GROUND_Y - 126, (x) => {
+    glow(x + 140, by - 50, 170, '255,196,120', 0.28);
+    // Pendant lamp over the table
+    ctx.strokeStyle = '#0d0710';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x + 140, 130);
+    ctx.lineTo(x + 140, by - 132);
+    ctx.stroke();
+    ctx.fillStyle = '#e0ad62';
+    ctx.beginPath();
+    ctx.moveTo(x + 126, by - 116);
+    ctx.quadraticCurveTo(x + 128, by - 134, x + 140, by - 134);
+    ctx.quadraticCurveTo(x + 152, by - 134, x + 154, by - 116);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fff1c1';
+    ctx.fillRect(x + 133, by - 117, 14, 2);
+  }, false);
+
+  // Friends bobbing as they play
+  FRIENDS.forEach((p, k) => {
+    drawPersonSprite('friend' + k, x + 32 + k * 54, by - 40 + Math.sin(t * 2 + k * 1.7) * 1.2, p);
+  });
+
+  cachedTile('gn-table-front', x, t, -2, by - 24, 286, GROUND_Y - by + 24, (x) => {
+    // Table
+    ctx.fillStyle = '#8a5a3a';
+    ctx.beginPath();
+    ctx.roundRect(x + 2, by - 4, 276, 10, 4);
+    ctx.fill();
+    ctx.fillStyle = '#5e3b26';
+    ctx.fillRect(x + 10, by + 6, 260, 26);
+    ctx.fillRect(x + 18, by + 32, 8, GROUND_Y - by - 32);
+    ctx.fillRect(x + 254, by + 32, 8, GROUND_Y - by - 32);
+
+    // Hands resting on the table
+    FRIENDS.forEach((p, k) => {
+      const px = x + 32 + k * 54;
+      ctx.fillStyle = p.skin;
+      ctx.beginPath();
+      ctx.arc(px - 10, by - 2, 3.6, 0, Math.PI * 2);
+      ctx.arc(px + 10, by - 2, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // The game in progress
+    ctx.fillStyle = '#2f8f5a';
+    ctx.fillRect(x + 86, by - 8, 108, 5);
+    ctx.fillStyle = '#f2c14e';
+    ctx.fillRect(x + 86, by - 8, 108, 1.5);
+    drawMeeple(x + 102, by - 8, '#d94f4f');
+    drawMeeple(x + 122, by - 8, '#3f8fd9');
+    drawMeeple(x + 168, by - 8, '#f2c14e');
+    ctx.fillStyle = '#f7f3ea';
+    ctx.fillRect(x + 56, by - 7, 12, 3);
+    ctx.fillRect(x + 220, by - 7, 12, 3);
+
+    // Place cards
+    FRIENDS.forEach((p, k) => {
+      const px = x + 32 + k * 54;
+      ctx.fillStyle = '#fbf7ee';
+      ctx.beginPath();
+      ctx.roundRect(px - 19, by + 11, 38, 15, 2);
+      ctx.fill();
+      ctx.fillStyle = p.shirt;
+      ctx.fillRect(px - 19, by + 11, 38, 2.5);
+      ctx.fillStyle = '#3a2530';
+      ctx.font = 'bold 9px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(p.name, px, by + 23);
+    });
+  }, false);
+
+  // The die being rolled
+  const roll = Math.floor(t * 0.7) % 6;
+  ctx.fillStyle = '#f4efe6';
   ctx.beginPath();
-  ctx.moveTo(x + 140, 130);
-  ctx.lineTo(x + 140, by - 132);
-  ctx.stroke();
-  ctx.fillStyle = '#e0ad62';
-  ctx.beginPath();
-  ctx.moveTo(x + 126, by - 116);
-  ctx.quadraticCurveTo(x + 128, by - 134, x + 140, by - 134);
-  ctx.quadraticCurveTo(x + 152, by - 134, x + 154, by - 116);
-  ctx.closePath();
+  ctx.roundRect(x + 140, by - 17, 9, 9, 2);
   ctx.fill();
-  ctx.fillStyle = '#fff1c1';
-  ctx.fillRect(x + 133, by - 117, 14, 2);
-
-  FRIENDS.forEach((p, k) => {
-    const px = x + 32 + k * 54;
-    const py = by - 40 + Math.sin(t * 2 + k * 1.7) * 1.2;
-    drawPerson(px, py, p);
-  });
-
-  // Table
-  ctx.fillStyle = '#8a5a3a';
-  ctx.beginPath();
-  ctx.roundRect(x + 2, by - 4, 276, 10, 4);
-  ctx.fill();
-  ctx.fillStyle = '#5e3b26';
-  ctx.fillRect(x + 10, by + 6, 260, 26);
-  ctx.fillRect(x + 18, by + 32, 8, GROUND_Y - by - 32);
-  ctx.fillRect(x + 254, by + 32, 8, GROUND_Y - by - 32);
-
-  // Hands resting on the table
-  FRIENDS.forEach((p, k) => {
-    const px = x + 32 + k * 54;
-    ctx.fillStyle = p.skin;
-    ctx.beginPath();
-    ctx.arc(px - 10, by - 2, 3.6, 0, Math.PI * 2);
-    ctx.arc(px + 10, by - 2, 3.6, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  // The game in progress
-  ctx.fillStyle = '#2f8f5a';
-  ctx.fillRect(x + 86, by - 8, 108, 5);
-  ctx.fillStyle = '#f2c14e';
-  ctx.fillRect(x + 86, by - 8, 108, 1.5);
-  drawMeeple(x + 102, by - 8, '#d94f4f');
-  drawMeeple(x + 122, by - 8, '#3f8fd9');
-  drawMeeple(x + 168, by - 8, '#f2c14e');
-  ctx.fillStyle = '#f7f3ea';
-  ctx.fillRect(x + 56, by - 7, 12, 3);
-  ctx.fillRect(x + 220, by - 7, 12, 3);
-
-  // Place cards
-  FRIENDS.forEach((p, k) => {
-    const px = x + 32 + k * 54;
-    ctx.fillStyle = '#fbf7ee';
-    ctx.beginPath();
-    ctx.roundRect(px - 19, by + 11, 38, 15, 2);
-    ctx.fill();
-    ctx.fillStyle = p.shirt;
-    ctx.fillRect(px - 19, by + 11, 38, 2.5);
-    ctx.fillStyle = '#3a2530';
-    ctx.font = 'bold 9px -apple-system, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(p.name, px, by + 23);
-  });
+  ctx.fillStyle = '#c23b3b';
+  for (let d = 0; d <= roll % 3; d++) ctx.fillRect(x + 141.5 + d * 2.5, by - 15.5 + d * 2.5, 1.8, 1.8);
 }
 
 // ─── Русский Клуб: Fall Fest ────────────────────────────────────────────────
@@ -1196,11 +1208,11 @@ function drawFestBackdrop(scroll, t) {
 
   eachTile(scroll * 0.45, 270, (tx, i) => {
     const kind = mod(i, 4);
-    cachedTile('fest-' + kind, tx, t, -4, 270, 280, GROUND_Y - 270, (x, tt) => {
+    if (kind === 1) drawStage(tx + 6, t);
+    else if (kind === 3) drawMovieCorner(tx + 12, t);
+    else cachedTile('fest-' + kind, tx, t, -4, 270, 280, GROUND_Y - 270, (x, tt) => {
       if (kind === 0) drawFoodStand(x + 22, 'Блины', 'blini', tt);
-      else if (kind === 1) drawStage(x + 6, tt);
-      else if (kind === 2) drawFoodStand(x + 22, 'Пельмени · Борщ', 'pelmeni', tt);
-      else drawMovieCorner(x + 12, tt);
+      else drawFoodStand(x + 22, 'Пельмени · Борщ', 'pelmeni', tt);
     });
   });
 
@@ -1488,7 +1500,7 @@ function drawStage(x, t) {
   const gy = floorY - 84;
   const gx = x + 210;
 
-  if (drawStatic) {
+  cachedTile('stage-back', x, t, -8, 290, 272, GROUND_Y - 290, (x) => {
   ctx.fillStyle = '#8b1a1a';
   ctx.fillRect(x, top, w, floorY - top);
   ctx.fillStyle = 'rgba(0,0,0,0.18)';
@@ -1526,8 +1538,13 @@ function drawStage(x, t) {
     ctx.fill();
   });
 
-  // Piano with the pianist peeking over it
-  drawPerson(x + 56, floorY - 82 + Math.sin(t * 6) * 0.8, PIANIST);
+  }, false);
+
+  // Pianist peeking over the piano, swaying as they play
+  drawPersonSprite('pianist', x + 56, floorY - 82 + Math.sin(t * 6) * 0.8, PIANIST);
+
+  cachedTile('stage-front', x, t, -8, 290, 272, GROUND_Y - 290, (x) => {
+  const gx = x + 210;
   ctx.fillStyle = '#1d1416';
   ctx.beginPath();
   ctx.roundRect(x + 26, floorY - 64, 72, 64, [4, 4, 0, 0]);
@@ -1585,8 +1602,7 @@ function drawStage(x, t) {
   ctx.fillRect(x - 6, floorY, w + 12, 5);
   ctx.fillStyle = 'rgba(0,0,0,0.2)';
   for (let s = x + 30; s < x + w; s += 40) ctx.fillRect(s, floorY + 5, 2, GROUND_Y - floorY - 5);
-  }
-  if (!drawLive) return;
+  }, false);
 
   // Strumming hand
   ctx.fillStyle = GUITARIST.skin;
@@ -1632,11 +1648,7 @@ function drawChef(x, y, p) {
   ctx.stroke();
 }
 
-function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
-  const cy = sy + sh - 30;
-  const px = sx + 92;
-  const fx = sx + 160;
-  if (drawStatic) {
+function drawKukhnyaBack(sx, sy, sw, sh) {
   // Tiled restaurant-kitchen wall
   ctx.fillStyle = '#eef2f2';
   ctx.fillRect(sx, sy, sw, sh);
@@ -1668,16 +1680,21 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
     ctx.fillRect(px, sy + 34, 20, 10);
     ctx.fillRect(px - 3, sy + 34, 26, 2);
   });
+}
 
-  // Two chefs at work
+// Two chefs at work; the second one bobs as she cooks.
+function drawKukhnyaChefs(sx, sy, t) {
   ctx.save();
   ctx.translate(sx, sy);
   ctx.scale(0.85, 0.85);
-  drawChef(76, 58, CHEF_A);
-  drawChef(172, 60 + Math.sin(t * 3) * 0.8, CHEF_B);
+  drawPersonSprite('chefA', 76, 58, CHEF_A, {}, true);
+  drawPersonSprite('chefB', 172, 60 + Math.sin(t * 3) * 0.8, CHEF_B, {}, true);
   ctx.restore();
+}
 
+function drawKukhnyaFront(sx, sy, sw, sh) {
   // Steel counter and stove
+  const cy = sy + sh - 30;
   ctx.fillStyle = '#b8c0c4';
   ctx.fillRect(sx, cy, sw, 30);
   ctx.fillStyle = '#dfe4e6';
@@ -1685,7 +1702,8 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   ctx.fillStyle = 'rgba(0,0,0,0.12)';
   for (let k = 1; k < 4; k++) ctx.fillRect(sx + k * 54, cy + 6, 1, 24);
 
-  // Big red pot being stirred, steaming
+  // Big red pot
+  const px = sx + 92;
   ctx.fillStyle = '#c0392b';
   ctx.beginPath();
   ctx.roundRect(px - 16, cy - 16, 32, 17, 3);
@@ -1694,6 +1712,7 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   ctx.fillRect(px - 19, cy - 16, 38, 3);
 
   // Pan
+  const fx = sx + 160;
   ctx.fillStyle = '#2b2b2b';
   ctx.beginPath();
   ctx.ellipse(fx, cy - 4, 15, 4, 0, 0, Math.PI * 2);
@@ -1709,9 +1728,17 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   ctx.strokeText('КУХНЯ', sx + 8, sy + sh - 8);
   ctx.fillStyle = '#d6261e';
   ctx.fillText('КУХНЯ', sx + 8, sy + sh - 8);
-  }
-  if (!drawLive) return;
 
+  // Screen vignette
+  const vg = ctx.createRadialGradient(sx + sw / 2, sy + sh / 2, sh * 0.45, sx + sw / 2, sy + sh / 2, sw * 0.7);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.3)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(sx, sy, sw, sh);
+}
+
+function drawKukhnyaLive(sx, sy, sw, sh, t) {
+  const cy = sy + sh - 30, px = sx + 92, fx = sx + 160;
   // Spoon stirring the pot
   ctx.strokeStyle = '#7a5a3a';
   ctx.lineWidth = 2;
@@ -1726,7 +1753,6 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
     for (let k = 0; k < 10; k++) ctx.lineTo(px - 7 + s * 12 + Math.sin(t * 3 + k * 0.6 + s) * 2, cy - 20 - k * 2);
     ctx.stroke();
   }
-
   // Food being flipped in the pan
   const hop = Math.abs(Math.sin(t * 3.5)) * 16;
   ctx.fillStyle = '#e0a040';
@@ -1735,24 +1761,80 @@ function drawKukhnyaEpisode(sx, sy, sw, sh, t) {
   ctx.fill();
 }
 
+const AUDIENCE_HAIR  = ['#3a2a1f', '#e2c06c', '#6b4226', '#1b1b1b', '#c8a060'];
+const AUDIENCE_SHIRT = ['#4f7bd9', '#3fa66b', '#e8829a', '#9b6dd6', '#f0a640'];
+
 function drawMovieCorner(x, t) {
   const sx = x + 14, sy = 312, sw = 214, sh = 118;
+  const clipScreen = (x) => {
+    ctx.beginPath();
+    ctx.rect(x + 14, sy, sw, sh);
+    ctx.clip();
+  };
 
-  // Marquee sign
-  if (drawStatic) {
-  ctx.fillStyle = '#2a1a12';
-  ctx.beginPath();
-  ctx.roundRect(x + 76, 278, 90, 26, 4);
-  ctx.fill();
-  ctx.fillStyle = '#ffd75a';
-  ctx.font = 'bold 14px -apple-system, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('КИНО', x + 121, 296);
+  cachedTile('movie-back', x, t, 4, 274, 236, GROUND_Y - 274, (x) => {
+    // Marquee sign
+    ctx.fillStyle = '#2a1a12';
+    ctx.beginPath();
+    ctx.roundRect(x + 76, 278, 90, 26, 4);
+    ctx.fill();
+    ctx.fillStyle = '#ffd75a';
+    ctx.font = 'bold 14px -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('КИНО', x + 121, 296);
 
-  ctx.fillStyle = '#1d1d1d';
-  ctx.fillRect(sx - 5, sy - 5, sw + 10, sh + 10);
+    ctx.fillStyle = '#1d1d1d';
+    ctx.fillRect(x + 14 - 5, sy - 5, sw + 10, sh + 10);
+
+    // An episode of «Кухня» on screen
+    ctx.save();
+    clipScreen(x);
+    drawKukhnyaBack(x + 14, sy, sw, sh);
+    ctx.restore();
+
+    // Audience bodies
+    for (let k = 0; k < 5; k++) {
+      const ax = x + 28 + k * 44;
+      ctx.fillStyle = AUDIENCE_SHIRT[k];
+      ctx.beginPath();
+      ctx.roundRect(ax - 14, 474, 28, 22, [10, 10, 0, 0]);
+      ctx.fill();
+    }
+  }, false);
+
+  drawKukhnyaChefs(sx, sy, t);
+
+  // Audience heads, nodding along
+  for (let k = 0; k < 5; k++) {
+    ctx.fillStyle = AUDIENCE_HAIR[k];
+    ctx.beginPath();
+    ctx.arc(x + 28 + k * 44, 466 + Math.sin(t * 1.5 + k) * 0.6, 11, 0, Math.PI * 2);
+    ctx.fill();
   }
-  if (drawLive) for (let k = 0; k < 10; k++) {
+
+  cachedTile('movie-front', x, t, 4, 274, 236, GROUND_Y - 274, (x) => {
+    ctx.save();
+    clipScreen(x);
+    drawKukhnyaFront(x + 14, sy, sw, sh);
+    ctx.restore();
+
+    // Seats
+    for (let k = 0; k < 5; k++) {
+      const ax = x + 28 + k * 44;
+      ctx.fillStyle = '#7a1f1f';
+      ctx.beginPath();
+      ctx.roundRect(ax - 18, 486, 36, 40, [8, 8, 2, 2]);
+      ctx.fill();
+      ctx.fillStyle = '#5a1414';
+      ctx.fillRect(ax - 18, 520, 36, 8);
+      ctx.fillStyle = '#2a1a12';
+      ctx.fillRect(ax - 14, 528, 3, GROUND_Y - 528);
+      ctx.fillRect(ax + 11, 528, 3, GROUND_Y - 528);
+    }
+  }, false);
+
+  // Blinking marquee bulbs
+  for (let k = 0; k < 10; k++) {
     ctx.fillStyle = (Math.floor(t * 4) + k) % 2 ? '#ffd75a' : '#7a5a2a';
     ctx.beginPath();
     ctx.arc(x + 80 + k * 9.2, 281, 1.6, 0, Math.PI * 2);
@@ -1760,47 +1842,7 @@ function drawMovieCorner(x, t) {
     ctx.fill();
   }
 
-  // An episode of «Кухня» on screen
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(sx, sy, sw, sh);
-  ctx.clip();
-  drawKukhnyaEpisode(sx, sy, sw, sh, t);
-  if (drawStatic) {
-  const vg = ctx.createRadialGradient(sx + sw / 2, sy + sh / 2, sh * 0.45, sx + sw / 2, sy + sh / 2, sw * 0.7);
-  vg.addColorStop(0, 'rgba(0,0,0,0)');
-  vg.addColorStop(1, 'rgba(0,0,0,0.3)');
-  ctx.fillStyle = vg;
-  ctx.fillRect(sx, sy, sw, sh);
-  }
-  ctx.restore();
-  if (!drawStatic) return;
-
-  // Audience watching from their seats
-  const hairs = ['#3a2a1f', '#e2c06c', '#6b4226', '#1b1b1b', '#c8a060'];
-  for (let k = 0; k < 5; k++) {
-    const ax = x + 28 + k * 44;
-    ctx.fillStyle = ['#4f7bd9', '#3fa66b', '#e8829a', '#9b6dd6', '#f0a640'][k];
-    ctx.beginPath();
-    ctx.roundRect(ax - 14, 474, 28, 22, [10, 10, 0, 0]);
-    ctx.fill();
-    ctx.fillStyle = hairs[k];
-    ctx.beginPath();
-    ctx.arc(ax, 466 + Math.sin(t * 1.5 + k) * 0.6, 11, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  for (let k = 0; k < 5; k++) {
-    const ax = x + 28 + k * 44;
-    ctx.fillStyle = '#7a1f1f';
-    ctx.beginPath();
-    ctx.roundRect(ax - 18, 486, 36, 40, [8, 8, 2, 2]);
-    ctx.fill();
-    ctx.fillStyle = '#5a1414';
-    ctx.fillRect(ax - 18, 520, 36, 8);
-    ctx.fillStyle = '#2a1a12';
-    ctx.fillRect(ax - 14, 528, 3, GROUND_Y - 528);
-    ctx.fillRect(ax + 11, 528, 3, GROUND_Y - 528);
-  }
+  drawKukhnyaLive(sx, sy, sw, sh, t);
 }
 
 function drawScene(world, scroll, t) {
